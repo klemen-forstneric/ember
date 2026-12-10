@@ -64,3 +64,71 @@ func TestStopDrainsTheConsumerBeforeStoppingTheSource(t *testing.T) {
 
 	assert.Equal(t, []string{"consumer", "source"}, order)
 }
+
+type stubSubscription struct {
+	name string
+}
+
+func (s stubSubscription) Name() string { return s.name }
+func (s stubSubscription) Handle(ctx context.Context, e *ReceivedEvent) error {
+	return nil
+}
+
+type stubEventMarshaler struct {
+	unmarshalErr error
+}
+
+func (m stubEventMarshaler) Marshal(ctx context.Context, e Event) (*MarshaledEvent, error) {
+	return nil, nil
+}
+func (m stubEventMarshaler) Unmarshal(ctx context.Context, e *MarshaledEvent) (Event, error) {
+	return nil, m.unmarshalErr
+}
+
+type inlineConsumer struct{}
+
+func (inlineConsumer) Run(ctx context.Context, name string, ch <-chan AckableEventEnvelope, consume ConsumeFunc) {
+	for env := range ch {
+		consume(ctx, env)
+	}
+}
+func (inlineConsumer) Stop() {}
+
+func TestSubscribeNacksUnmarshalErrorAndAcksUnknownEvent(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantAck  bool
+		wantNack bool
+	}{
+		{name: "unknown event acks", err: ErrUnknownEvent, wantAck: true},
+		{name: "wrapped unknown event acks", err: errors.Join(errors.New("wrap"), ErrUnknownEvent), wantAck: true},
+		{name: "unmarshal error nacks", err: errors.New("bad json"), wantNack: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := make(chan AckableEventEnvelope, 1)
+			var acked, nacked bool
+			ch <- AckableEventEnvelope{
+				EventEnvelope: EventEnvelope{
+					ID:       "evt-1",
+					EntityID: "ent-1",
+					Event:    &MarshaledEvent{Type: "order.created", Data: []byte(`{}`)},
+				},
+				Ack:  func() { acked = true },
+				Nack: func() { nacked = true },
+			}
+			close(ch)
+
+			src := &mockSource{}
+			src.On("Subscribe", mock.Anything, "sub").Return((<-chan AckableEventEnvelope)(ch), nil)
+			s := NewSubscriber(stubEventMarshaler{unmarshalErr: tc.err}, src, inlineConsumer{}, NopLogger)
+
+			err := s.Subscribe(context.Background(), stubSubscription{name: "sub"})
+			assert.NoError(t, err)
+			assert.Equal(t, tc.wantAck, acked)
+			assert.Equal(t, tc.wantNack, nacked)
+		})
+	}
+}

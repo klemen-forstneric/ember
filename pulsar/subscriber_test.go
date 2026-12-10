@@ -230,3 +230,40 @@ func (s *SubscriberSuite) TestUnsubscribeUnknownNameErrors() {
 	s.ErrorContains(s.sub.Unsubscribe("nope"), "not subscribed")
 	s.reg.AssertNotCalled(s.T(), "Release", mock.Anything)
 }
+
+func (s *SubscriberSuite) TestMalformedPayloadNacksMessage() {
+	c := s.newConsumer(3, true)
+	out := s.start(c)
+
+	bad := pulsar.ConsumerMessage{Message: stubMessage{payload: []byte(`not-json`)}}
+	c.in <- bad
+	c.in <- msgFor(s.T(), "order.created", "e1", "corr-1", 0)
+
+	select {
+	case env := <-out:
+		s.Equal("e1", env.EntityID)
+		env.Ack()
+	case <-time.After(time.Second):
+		s.FailNow("timed out waiting for valid envelope after malformed message")
+	}
+
+	s.sub.Stop()
+	s.Equal(1, c.callCount("Nack"))
+	s.Equal(1, c.callCount("Ack"))
+}
+
+func (s *SubscriberSuite) TestClosedConsumerChannelExitsCleanly() {
+	c := s.newConsumer(1, true)
+	out := s.start(c)
+
+	close(c.in)
+
+	select {
+	case _, ok := <-out:
+		s.False(ok, "out channel should close once all consumer channels close")
+	case <-time.After(time.Second):
+		s.FailNow("timed out waiting for out channel to close")
+	}
+
+	s.sub.Stop()
+}

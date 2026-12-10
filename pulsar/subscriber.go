@@ -81,10 +81,14 @@ func (s *Subscriber) Subscribe(ctx context.Context, name string) (<-chan ember.A
 
 			for {
 				select {
-				case msg := <-c.Chan():
+				case msg, ok := <-c.Chan():
+					if !ok {
+						return
+					}
 					var m message
 					if err := json.Unmarshal(msg.Payload(), &m); err != nil {
 						s.logger.Error(ctx, "Could not unmarshal the message", err)
+						c.Nack(msg)
 						continue
 					}
 

@@ -76,13 +76,15 @@ func (s *Subscriber) Subscribe(ctx context.Context, sub Subscription, m ...Subsc
 
 		event, err := s.marshaler.Unmarshal(ctx, envelope.Event)
 
-		if err == ErrUnknownEvent {
+		if errors.Is(err, ErrUnknownEvent) {
 			s.logger.Debug(ctx, "Event skipped", "error", err, "subscription", sub.Name())
 			envelope.Ack()
 			return
 		} else if err != nil {
-			s.logger.Error(ctx, "Failed to unmarshal the event", err)
-			envelope.Ack()
+			s.logger.Error(ctx, "Failed to unmarshal the event", err,
+				"event_id", envelope.ID, "type", envelope.Event.Type,
+				"entity_id", envelope.EntityID, "subscription", sub.Name())
+			envelope.Nack()
 			return
 		}
 
