@@ -171,7 +171,11 @@ func (r *PollingRelay) publish(ctx context.Context, partition int) (int, error) 
 	}
 
 	expiresAt := time.Now().UTC().Add(r.cfg.Retention)
-	if err := r.repository.MarkPublished(ctx, ids, expiresAt); err != nil {
+	// Events in ids were already published to the sink; detach cancellation so a
+	// shutdown during the batch does not abort MarkPublished and republish them.
+	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := r.repository.MarkPublished(markCtx, ids, expiresAt); err != nil {
 		return 0, err
 	}
 

@@ -465,3 +465,21 @@ func (s *PollingRelaySuite) TestNewRelayNilLoggerAccepted() {
 	s.Require().NoError(err)
 	s.NotNil(r)
 }
+
+func (s *PollingRelaySuite) TestMarkPublishedUsesUncanceledContextOnShutdown() {
+	ctx, cancel := context.WithCancel(context.Background())
+	batch := []EventEnvelope{evt("e1", "A")}
+	s.repository.On("ListUnpublished", mock.Anything, 0, 3).Return(batch, nil).Once()
+	s.sink.On("Publish", mock.Anything, batch).Run(func(mock.Arguments) {
+		cancel()
+	}).Return(nil).Once()
+	s.repository.On("MarkPublished", mock.MatchedBy(func(c context.Context) bool {
+		return c.Err() == nil
+	}), []string{"e1"}, mock.Anything).Return(nil).Once()
+
+	published, err := s.r.publish(ctx, 0)
+
+	s.Require().NoError(err)
+	s.Equal(1, published)
+	s.repository.AssertExpectations(s.T())
+}
