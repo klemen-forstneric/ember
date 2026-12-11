@@ -87,7 +87,7 @@ func NewStore(client goredis.Cmdable, cfg Config) *Store {
 	return s
 }
 
-func (s *Store) Claim(ctx context.Context, key string) (middleware.Claim, error) {
+func (s *Store) Claim(ctx context.Context, key string) (middleware.Lease, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, err
@@ -108,7 +108,7 @@ func (s *Store) Claim(ctx context.Context, key string) (middleware.Claim, error)
 
 	previous, err := s.client.SetArgs(ctx, fullKey, inflight, args).Result()
 	if errors.Is(err, goredis.Nil) {
-		return &claim{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
+		return &lease{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("ember/middleware/redis: claim: %w", err)
@@ -129,7 +129,7 @@ func (s *Store) Claim(ctx context.Context, key string) (middleware.Claim, error)
 	switch e.Status {
 	case statusInflight:
 		if e.Nonce == nonce {
-			return &claim{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
+			return &lease{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
 		}
 		return nil, middleware.ErrEventInFlight
 	case statusDone:
@@ -139,24 +139,24 @@ func (s *Store) Claim(ctx context.Context, key string) (middleware.Claim, error)
 	}
 }
 
-type claim struct {
+type lease struct {
 	client       goredis.Cmdable
 	key          string
 	inflight     string
 	completedTTL time.Duration
 }
 
-func (c *claim) Complete(ctx context.Context) error {
+func (l *lease) Complete(ctx context.Context) error {
 	done, err := json.Marshal(entry{Status: statusDone})
 	if err != nil {
 		return fmt.Errorf("ember/middleware/redis: encode completed entry: %w", err)
 	}
-	return completeScript.Run(ctx, c.client, []string{c.key},
-		c.inflight, done, strconv.FormatInt(c.completedTTL.Milliseconds(), 10)).Err()
+	return completeScript.Run(ctx, l.client, []string{l.key},
+		l.inflight, done, strconv.FormatInt(l.completedTTL.Milliseconds(), 10)).Err()
 }
 
-func (c *claim) Release(ctx context.Context) error {
-	return releaseScript.Run(ctx, c.client, []string{c.key}, c.inflight).Err()
+func (l *lease) Release(ctx context.Context) error {
+	return releaseScript.Run(ctx, l.client, []string{l.key}, l.inflight).Err()
 }
 
 var _ middleware.IdempotencyStore = (*Store)(nil)

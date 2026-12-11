@@ -12,55 +12,55 @@ import (
 	"github.com/klemen-forstneric/ember/middleware"
 )
 
-type stubClaim struct {
+type stubLease struct {
 	completed int
 	released  int
 }
 
-func (c *stubClaim) Complete(context.Context) error { c.completed++; return nil }
-func (c *stubClaim) Release(context.Context) error  { c.released++; return nil }
+func (l *stubLease) Complete(context.Context) error { l.completed++; return nil }
+func (l *stubLease) Release(context.Context) error  { l.released++; return nil }
 
 type stubStore struct {
-	claim middleware.Claim
+	lease middleware.Lease
 	err   error
 }
 
-func (s *stubStore) Claim(context.Context, string) (middleware.Claim, error) {
-	return s.claim, s.err
+func (s *stubStore) Claim(context.Context, string) (middleware.Lease, error) {
+	return s.lease, s.err
 }
 
 func TestIdempotent_CompletesOnSuccess(t *testing.T) {
-	c := &stubClaim{}
-	h := middleware.Idempotent("evt", &stubStore{claim: c}, ember.NopLogger)(
+	l := &stubLease{}
+	h := middleware.Idempotent("evt", &stubStore{lease: l}, ember.NopLogger)(
 		func(context.Context, *ember.ReceivedEvent) error { return nil },
 	)
 
 	require.NoError(t, h(context.Background(), &ember.ReceivedEvent{ID: "e-1"}))
-	assert.Equal(t, 1, c.completed)
-	assert.Equal(t, 0, c.released)
+	assert.Equal(t, 1, l.completed)
+	assert.Equal(t, 0, l.released)
 }
 
 func TestIdempotent_ReleasesOnError(t *testing.T) {
-	c := &stubClaim{}
-	h := middleware.Idempotent("evt", &stubStore{claim: c}, ember.NopLogger)(
+	l := &stubLease{}
+	h := middleware.Idempotent("evt", &stubStore{lease: l}, ember.NopLogger)(
 		func(context.Context, *ember.ReceivedEvent) error { return errors.New("boom") },
 	)
 
 	require.Error(t, h(context.Background(), &ember.ReceivedEvent{ID: "e-1"}))
-	assert.Equal(t, 0, c.completed)
-	assert.Equal(t, 1, c.released)
+	assert.Equal(t, 0, l.completed)
+	assert.Equal(t, 1, l.released)
 }
 
-// A panic must not leave the claim held until TTL, or redelivery is delayed.
+// A panic must not leave the lease held until TTL, or redelivery is delayed.
 func TestIdempotent_ReleasesOnPanic(t *testing.T) {
-	c := &stubClaim{}
-	h := middleware.Idempotent("evt", &stubStore{claim: c}, ember.NopLogger)(
+	l := &stubLease{}
+	h := middleware.Idempotent("evt", &stubStore{lease: l}, ember.NopLogger)(
 		func(context.Context, *ember.ReceivedEvent) error { panic("boom") },
 	)
 
 	assert.PanicsWithValue(t, "boom", func() { _ = h(context.Background(), &ember.ReceivedEvent{ID: "e-1"}) })
-	assert.Equal(t, 0, c.completed)
-	assert.Equal(t, 1, c.released)
+	assert.Equal(t, 0, l.completed)
+	assert.Equal(t, 1, l.released)
 }
 
 func TestIdempotent_InFlightReturnsRetryableErrorAndCompletedSkips(t *testing.T) {

@@ -12,8 +12,8 @@ var (
 	ErrEventInFlight    = errors.New("ember/middleware: event is already in flight")
 )
 
-// Claim represents an owned in-flight lease on an event idempotency key.
-type Claim interface {
+// Lease represents an owned in-flight lease on an event idempotency key.
+type Lease interface {
 	Complete(ctx context.Context) error
 	Release(ctx context.Context) error
 }
@@ -23,12 +23,12 @@ type Claim interface {
 // redeliveries for the full dedup window.
 //
 // Claim returns:
-//   - (claim, nil) when the caller acquired the lease and must call Complete on
+//   - (lease, nil) when the caller acquired the lease and must call Complete on
 //     success or Release on failure;
 //   - (nil, nil) when the event was already completed and should be skipped;
 //   - (nil, ErrEventInFlight) when another worker currently holds the lease.
 type IdempotencyStore interface {
-	Claim(ctx context.Context, key string) (Claim, error)
+	Claim(ctx context.Context, key string) (Lease, error)
 }
 
 // Idempotent deduplicates events with a two-phase store: a short in-flight
@@ -40,7 +40,7 @@ func Idempotent(keyPrefix string, store IdempotencyStore, l ember.LoggerCtx) emb
 		return func(ctx context.Context, e *ember.ReceivedEvent) error {
 			key := keyPrefix + "_" + e.ID
 
-			claim, err := store.Claim(ctx, key)
+			lease, err := store.Claim(ctx, key)
 			if errors.Is(err, ErrEventInFlight) {
 				return ErrEventInFlight
 			}
@@ -48,7 +48,7 @@ func Idempotent(keyPrefix string, store IdempotencyStore, l ember.LoggerCtx) emb
 				l.Error(ctx, "Failed to claim event idempotency key", err, "event_id", e.ID, "key", key)
 				return ErrStoreUnavailable
 			}
-			if claim == nil {
+			if lease == nil {
 				l.Info(ctx, "Skipping already handled event", "event_id", e.ID, "key", key)
 				return nil
 			}
@@ -61,8 +61,8 @@ func Idempotent(keyPrefix string, store IdempotencyStore, l ember.LoggerCtx) emb
 					return
 				}
 				relCtx := context.WithoutCancel(ctx)
-				if relErr := claim.Release(relCtx); relErr != nil {
-					l.Warn(ctx, "Failed to release event idempotency claim", "event_id", e.ID,
+				if relErr := lease.Release(relCtx); relErr != nil {
+					l.Warn(ctx, "Failed to release event idempotency lease", "event_id", e.ID,
 						"key", key, "error", relErr)
 				}
 			}()
@@ -73,7 +73,7 @@ func Idempotent(keyPrefix string, store IdempotencyStore, l ember.LoggerCtx) emb
 			}
 
 			handled = true
-			if compErr := claim.Complete(context.WithoutCancel(ctx)); compErr != nil {
+			if compErr := lease.Complete(context.WithoutCancel(ctx)); compErr != nil {
 				l.Warn(ctx, "Failed to mark event idempotency key completed", "event_id", e.ID,
 					"key", key, "error", compErr)
 			}
