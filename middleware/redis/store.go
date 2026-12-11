@@ -126,13 +126,12 @@ func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, e
 		return nil, fmt.Errorf("ember/middleware/redis: decode entry: %w", err)
 	}
 
-	switch e.Status {
-	case statusInflight:
-		if e.Nonce == nonce {
-			return &lease{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
-		}
+	switch {
+	case e.Status == statusInflight && e.Nonce == nonce:
+		return &lease{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
+	case e.Status == statusInflight:
 		return nil, middleware.ErrEventInFlight
-	case statusDone:
+	case e.Status == statusDone:
 		return nil, nil
 	default:
 		return nil, fmt.Errorf("ember/middleware/redis: unknown entry status %q", e.Status)
