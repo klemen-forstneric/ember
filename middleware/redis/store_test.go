@@ -91,3 +91,24 @@ func (s *StoreSuite) TestReleaseFreesKeyForRetry() {
 	s.Require().NoError(err)
 	s.Require().NotNil(c2)
 }
+
+func (s *StoreSuite) TestLegacyLockerHexTokenTreatedAsCompleted() {
+	ctx := context.Background()
+
+	// Legacy ember/redis.Locker wrote a 32-char hex token with the dedup TTL.
+	s.Require().NoError(s.mr.Set("ember:idem:evt:legacy", "0123456789abcdef0123456789abcdef"))
+
+	c, err := s.store.Claim(ctx, "evt:legacy")
+	s.Require().NoError(err)
+	s.Nil(c)
+}
+
+func (s *StoreSuite) TestCorruptEntryReturnsError() {
+	ctx := context.Background()
+
+	s.Require().NoError(s.mr.Set("ember:idem:evt:corrupt", "not-json-or-legacy-token"))
+
+	c, err := s.store.Claim(ctx, "evt:corrupt")
+	s.Require().Error(err)
+	s.Nil(c)
+}

@@ -1,5 +1,5 @@
 // Package redis provides a Redis/Valkey-backed implementation of
-// middleware.IdempotencyStore for use with middleware.IdempotentStore.
+// middleware.IdempotencyStore for use with middleware.Idempotent.
 package redis
 
 import (
@@ -116,6 +116,13 @@ func (s *Store) Claim(ctx context.Context, key string) (middleware.Claim, error)
 
 	var e entry
 	if err := json.Unmarshal([]byte(previous), &e); err != nil {
+		// Rolling-deploy compatibility: the legacy ember/redis.Locker stored a
+		// 16-byte random token as a 32-char hex string for the full dedup TTL.
+		if len(previous) == 32 {
+			if _, hexErr := hex.DecodeString(previous); hexErr == nil {
+				return nil, nil
+			}
+		}
 		return nil, fmt.Errorf("ember/middleware/redis: decode entry: %w", err)
 	}
 
