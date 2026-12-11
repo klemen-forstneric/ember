@@ -88,11 +88,13 @@ func (s *Store) Claim(ctx context.Context, key string) (middleware.Claim, error)
 	val := inflightPrefix + hex.EncodeToString(raw[:])
 	fullKey := s.prefix + key
 
-	previous, err := s.client.SetArgs(ctx, fullKey, val, goredis.SetArgs{
+	args := goredis.SetArgs{
 		Mode: "NX",
 		Get:  true,
 		TTL:  s.inflightTTL,
-	}).Result()
+	}
+
+	previous, err := s.client.SetArgs(ctx, fullKey, val, args).Result()
 	if errors.Is(err, goredis.Nil) {
 		return &claim{client: s.client, key: fullKey, token: val, completedTTL: s.completedTTL}, nil
 	}
