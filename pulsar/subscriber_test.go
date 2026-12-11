@@ -26,7 +26,7 @@ func (m stubMessage) Payload() []byte         { return m.payload }
 func (m stubMessage) RedeliveryCount() uint32 { return m.redelivered }
 func (m stubMessage) Key() string             { return m.key }
 
-func msgFor(t *testing.T, eventType, entityID, correlationID string, redelivered uint32) pulsar.ConsumerMessage {
+func msgFor(t *testing.T, eventType, entityID, correlationID string, redelivered uint32) pulsar.Message {
 	t.Helper()
 	payload, err := json.Marshal(&message{
 		ID:            "evt-1",
@@ -39,7 +39,7 @@ func msgFor(t *testing.T, eventType, entityID, correlationID string, redelivered
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pulsar.ConsumerMessage{Message: stubMessage{payload: payload, redelivered: redelivered}}
+	return stubMessage{payload: payload, redelivered: redelivered}
 }
 
 type SubscriberSuite struct {
@@ -104,12 +104,10 @@ func (s *SubscriberSuite) TestOrderingKeyIsTheMessageKey() {
 	c := s.newConsumer(5, true)
 	out := s.start(c)
 	msg := msgFor(s.T(), "message.started", "message-1", "corr-1", 0)
-	msg.Message = stubMessage{
+	c.in <- stubMessage{
 		payload: msg.Payload(),
 		key:     "chat-1",
 	}
-
-	c.in <- msg
 
 	select {
 	case env := <-out:
@@ -216,6 +214,7 @@ func (s *SubscriberSuite) TestUnsubscribedNameCanBeSubscribedAgain() {
 	_, err := s.sub.Subscribe(context.Background(), "projector")
 
 	s.Require().NoError(err)
+	s.sub.Stop()
 }
 
 func (s *SubscriberSuite) TestSubscribingTwiceToOneNameErrors() {
@@ -224,6 +223,7 @@ func (s *SubscriberSuite) TestSubscribingTwiceToOneNameErrors() {
 	_, err := s.sub.Subscribe(context.Background(), "projector")
 
 	s.ErrorContains(err, "already subscribed")
+	s.sub.Stop()
 }
 
 func (s *SubscriberSuite) TestUnsubscribeUnknownNameErrors() {
@@ -235,8 +235,7 @@ func (s *SubscriberSuite) TestMalformedPayloadNacksMessage() {
 	c := s.newConsumer(3, true)
 	out := s.start(c)
 
-	bad := pulsar.ConsumerMessage{Message: stubMessage{payload: []byte(`not-json`)}}
-	c.in <- bad
+	c.in <- stubMessage{payload: []byte(`not-json`)}
 	c.in <- msgFor(s.T(), "order.created", "e1", "corr-1", 0)
 
 	select {
@@ -252,7 +251,7 @@ func (s *SubscriberSuite) TestMalformedPayloadNacksMessage() {
 	s.Equal(1, c.callCount("Ack"))
 }
 
-func (s *SubscriberSuite) TestClosedConsumerChannelExitsCleanly() {
+func (s *SubscriberSuite) TestClosedConsumerExitsCleanly() {
 	c := s.newConsumer(1, true)
 	out := s.start(c)
 
@@ -260,7 +259,7 @@ func (s *SubscriberSuite) TestClosedConsumerChannelExitsCleanly() {
 
 	select {
 	case _, ok := <-out:
-		s.False(ok, "out channel should close once all consumer channels close")
+		s.False(ok, "out channel should close once all consumers stop")
 	case <-time.After(time.Second):
 		s.FailNow("timed out waiting for out channel to close")
 	}

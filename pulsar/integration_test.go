@@ -378,7 +378,7 @@ func TestStopAcksTheEventItWasHandling(t *testing.T) {
 			Type:                        pulsar.Shared,
 			SubscriptionInitialPosition: pulsar.SubscriptionPositionEarliest,
 		}},
-	})
+	}, ember.NopLogger)
 	sub := blockingSubscription{
 		started: make(chan struct{}),
 		release: make(chan struct{}),

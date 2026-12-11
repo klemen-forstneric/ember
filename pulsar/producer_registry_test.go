@@ -156,3 +156,70 @@ func (s *ProducerRegistrySuite) TestConcurrentGetsForOneTopicCreateOneProducer()
 
 	s.client.AssertNumberOfCalls(s.T(), "CreateProducer", 1)
 }
+
+// fakePulsarProducer stands in for a *pulsar.Producer in producer recovery tests.
+type fakePulsarProducer struct {
+	pulsar.Producer
+	sendErr error
+	sent    int
+	closed  int
+}
+
+func (p *fakePulsarProducer) SendAsync(_ context.Context, msg *pulsar.ProducerMessage, cb func(pulsar.MessageID, *pulsar.ProducerMessage, error)) {
+	p.sent++
+	cb(nil, msg, p.sendErr)
+}
+
+func (p *fakePulsarProducer) Close() { p.closed++ }
+
+func (s *ProducerRegistrySuite) TestRecreatesClosedProducerOnNextSend() {
+	p1 := &fakePulsarProducer{sendErr: pulsar.ErrProducerClosed}
+	p2 := &fakePulsarProducer{}
+	s.client.On("CreateProducer", mock.Anything).Return(p1, nil).Once()
+	s.client.On("CreateProducer", mock.Anything).Return(p2, nil).Once()
+
+	r := NewProducerRegistry(s.client, map[string]string{"Created": "topic-a"})
+	ctx := context.Background()
+
+	prod, err := r.Get(ctx, "Created")
+	s.Require().NoError(err)
+
+	var sendErr error
+	prod.SendAsync(ctx, &pulsar.ProducerMessage{}, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
+		sendErr = err
+	})
+	s.ErrorIs(sendErr, pulsar.ErrProducerClosed)
+	s.Equal(1, p1.closed)
+
+	// Next send lazily creates p2 and succeeds through the same handle.
+	sendErr = errors.New("not called")
+	prod.SendAsync(ctx, &pulsar.ProducerMessage{}, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
+		sendErr = err
+	})
+	s.NoError(sendErr)
+	s.Equal(1, p2.sent)
+	s.Zero(p2.closed)
+	s.client.AssertNumberOfCalls(s.T(), "CreateProducer", 2)
+
+	s.Require().NoError(r.Close())
+	s.Equal(1, p1.closed, "old producer not closed twice")
+	s.Equal(1, p2.closed, "recreated producer closed on registry Close")
+}
+
+func (s *ProducerRegistrySuite) TestDoesNotResetOnTransientSendError() {
+	p1 := &fakePulsarProducer{sendErr: errors.New("temporary timeout")}
+	s.client.On("CreateProducer", mock.Anything).Return(p1, nil).Once()
+
+	r := NewProducerRegistry(s.client, map[string]string{"Created": "topic-a"})
+	ctx := context.Background()
+
+	prod, err := r.Get(ctx, "Created")
+	s.Require().NoError(err)
+
+	prod.SendAsync(ctx, &pulsar.ProducerMessage{}, func(pulsar.MessageID, *pulsar.ProducerMessage, error) {})
+	s.Zero(p1.closed)
+
+	prod.SendAsync(ctx, &pulsar.ProducerMessage{}, func(pulsar.MessageID, *pulsar.ProducerMessage, error) {})
+	s.Equal(2, p1.sent)
+	s.client.AssertNumberOfCalls(s.T(), "CreateProducer", 1)
+}
