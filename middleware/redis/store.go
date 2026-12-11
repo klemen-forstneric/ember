@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -16,13 +18,13 @@ import (
 )
 
 const (
-	inflightPrefix = "inflight:"
-	completedValue = "done"
+	statusInflight = "inflight"
+	statusDone     = "done"
 )
 
-// completeScript promotes an in-flight lease to "done" with the completed TTL
-// only if the key still holds our token, so a slow worker whose lease expired
-// cannot clobber a newer worker's state.
+// completeScript promotes an in-flight lease to done with the completed TTL
+// only if the key still holds our exact inflight entry, so a slow worker whose
+// lease expired cannot clobber a newer worker's state.
 var completeScript = goredis.NewScript(`
 if redis.call("get", KEYS[1]) == ARGV[1] then
 	redis.call("set", KEYS[1], ARGV[2], "PX", ARGV[3])
@@ -31,14 +33,20 @@ end
 return 0
 `)
 
-// releaseScript deletes the key only if it still holds our token, so a holder
-// whose lease already expired cannot delete another worker's claim or marker.
+// releaseScript deletes the key only if it still holds our exact inflight
+// entry, so a holder whose lease already expired cannot delete another
+// worker's claim or completed marker.
 var releaseScript = goredis.NewScript(`
 if redis.call("get", KEYS[1]) == ARGV[1] then
 	return redis.call("del", KEYS[1])
 end
 return 0
 `)
+
+type entry struct {
+	Status string `json:"s"`
+	Nonce  string `json:"n,omitempty"`
+}
 
 // Config tunes a Store's behavior. All fields are optional; the zero value
 // uses 30s InflightTTL, 24h CompletedTTL, and no extra key prefix.
@@ -82,45 +90,64 @@ func (s *Store) Claim(ctx context.Context, key string) (middleware.Claim, error)
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, err
 	}
-	val := inflightPrefix + hex.EncodeToString(raw[:])
-	fullKey := s.prefix + key
+	nonce := hex.EncodeToString(raw[:])
 
+	inflight, err := json.Marshal(entry{Status: statusInflight, Nonce: nonce})
+	if err != nil {
+		return nil, fmt.Errorf("ember/middleware/redis: encode inflight entry: %w", err)
+	}
+
+	fullKey := s.prefix + key
 	args := goredis.SetArgs{
 		Mode: "NX",
 		Get:  true,
 		TTL:  s.inflightTTL,
 	}
 
-	previous, err := s.client.SetArgs(ctx, fullKey, val, args).Result()
+	previous, err := s.client.SetArgs(ctx, fullKey, inflight, args).Result()
 	if errors.Is(err, goredis.Nil) {
-		return &claim{client: s.client, key: fullKey, token: val, completedTTL: s.completedTTL}, nil
+		return &claim{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ember/middleware/redis: claim: %w", err)
 	}
-	if previous == val {
-		return &claim{client: s.client, key: fullKey, token: val, completedTTL: s.completedTTL}, nil
+
+	var e entry
+	if err := json.Unmarshal([]byte(previous), &e); err != nil {
+		return nil, fmt.Errorf("ember/middleware/redis: decode entry: %w", err)
 	}
-	if previous == completedValue {
+
+	switch e.Status {
+	case statusInflight:
+		if e.Nonce == nonce {
+			return &claim{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
+		}
+		return nil, middleware.ErrEventInFlight
+	case statusDone:
 		return nil, nil
+	default:
+		return nil, fmt.Errorf("ember/middleware/redis: unknown entry status %q", e.Status)
 	}
-	return nil, middleware.ErrEventInFlight
 }
 
 type claim struct {
 	client       goredis.Cmdable
 	key          string
-	token        string
+	inflight     string
 	completedTTL time.Duration
 }
 
 func (c *claim) Complete(ctx context.Context) error {
+	done, err := json.Marshal(entry{Status: statusDone})
+	if err != nil {
+		return fmt.Errorf("ember/middleware/redis: encode completed entry: %w", err)
+	}
 	return completeScript.Run(ctx, c.client, []string{c.key},
-		c.token, completedValue, strconv.FormatInt(c.completedTTL.Milliseconds(), 10)).Err()
+		c.inflight, done, strconv.FormatInt(c.completedTTL.Milliseconds(), 10)).Err()
 }
 
 func (c *claim) Release(ctx context.Context) error {
-	return releaseScript.Run(ctx, c.client, []string{c.key}, c.token).Err()
+	return releaseScript.Run(ctx, c.client, []string{c.key}, c.inflight).Err()
 }
 
 var _ middleware.IdempotencyStore = (*Store)(nil)
