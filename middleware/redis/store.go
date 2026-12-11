@@ -17,9 +17,11 @@ import (
 	"github.com/klemen-forstneric/ember/middleware"
 )
 
+type entryStatus string
+
 const (
-	statusInflight = "inflight"
-	statusDone     = "done"
+	statusInflight entryStatus = "inflight"
+	statusDone     entryStatus = "done"
 )
 
 // completeScript promotes an in-flight lease to done with the completed TTL
@@ -44,8 +46,8 @@ return 0
 `)
 
 type entry struct {
-	Status string `json:"s"`
-	Nonce  string `json:"n,omitempty"`
+	Status entryStatus `json:"s"`
+	Nonce  string      `json:"n,omitempty"`
 }
 
 // Config tunes a Store's behavior. All fields are optional; the zero value
