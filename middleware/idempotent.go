@@ -22,13 +22,13 @@ type Lease interface {
 // markers so an ungraceful worker crash expires quickly instead of skipping
 // redeliveries for the full dedup window.
 //
-// Acquire returns:
+// TryAcquire returns:
 //   - (lease, nil) when the caller acquired the lease and must call Complete on
 //     success or Release on failure;
 //   - (nil, nil) when the event was already completed and should be skipped;
 //   - (nil, ErrEventInFlight) when another worker currently holds the lease.
 type IdempotencyStore interface {
-	Acquire(ctx context.Context, key string) (Lease, error)
+	TryAcquire(ctx context.Context, key string) (Lease, error)
 }
 
 // Idempotent deduplicates events with a two-phase store: a short in-flight
@@ -40,7 +40,7 @@ func Idempotent(keyPrefix string, store IdempotencyStore, l ember.LoggerCtx) emb
 		return func(ctx context.Context, e *ember.ReceivedEvent) error {
 			key := keyPrefix + "_" + e.ID
 
-			lease, err := store.Acquire(ctx, key)
+			lease, err := store.TryAcquire(ctx, key)
 			if errors.Is(err, ErrEventInFlight) {
 				return ErrEventInFlight
 			}

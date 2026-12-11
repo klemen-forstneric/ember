@@ -35,15 +35,15 @@ func (s *StoreSuite) SetupTest() {
 	})
 }
 
-func (s *StoreSuite) TestAcquireInFlightThenComplete() {
+func (s *StoreSuite) TestTryAcquireInFlightThenComplete() {
 	ctx := context.Background()
 
-	c1, err := s.store.Acquire(ctx, "evt:1")
+	c1, err := s.store.TryAcquire(ctx, "evt:1")
 	s.Require().NoError(err)
 	s.Require().NotNil(c1)
 
 	// While in flight, a second caller sees ErrEventInFlight (must nack, not skip).
-	c2, err := s.store.Acquire(ctx, "evt:1")
+	c2, err := s.store.TryAcquire(ctx, "evt:1")
 	s.ErrorIs(err, middleware.ErrEventInFlight)
 	s.Nil(c2)
 
@@ -51,7 +51,7 @@ func (s *StoreSuite) TestAcquireInFlightThenComplete() {
 	s.Require().NoError(c1.Complete(ctx))
 	s.Greater(s.mr.TTL("ember:idem:evt:1"), 23*time.Hour)
 
-	c3, err := s.store.Acquire(ctx, "evt:1")
+	c3, err := s.store.TryAcquire(ctx, "evt:1")
 	s.Require().NoError(err)
 	s.Nil(c3)
 }
@@ -59,21 +59,21 @@ func (s *StoreSuite) TestAcquireInFlightThenComplete() {
 func (s *StoreSuite) TestExpiredInFlightLeaseAllowsRedeliveryAndBlocksStaleRelease() {
 	ctx := context.Background()
 
-	stale, err := s.store.Acquire(ctx, "evt:crash")
+	stale, err := s.store.TryAcquire(ctx, "evt:crash")
 	s.Require().NoError(err)
 	s.Require().NotNil(stale)
 
 	// Simulate pod crash: short inflight lease expires.
 	s.mr.FastForward(31 * time.Second)
 
-	fresh, err := s.store.Acquire(ctx, "evt:crash")
+	fresh, err := s.store.TryAcquire(ctx, "evt:crash")
 	s.Require().NoError(err)
 	s.Require().NotNil(fresh)
 	s.Require().NoError(fresh.Complete(ctx))
 
 	// Stale worker finishing late cannot release or overwrite the completed entry.
 	s.Require().NoError(stale.Release(ctx))
-	c, err := s.store.Acquire(ctx, "evt:crash")
+	c, err := s.store.TryAcquire(ctx, "evt:crash")
 	s.Require().NoError(err)
 	s.Nil(c)
 }
@@ -81,13 +81,13 @@ func (s *StoreSuite) TestExpiredInFlightLeaseAllowsRedeliveryAndBlocksStaleRelea
 func (s *StoreSuite) TestReleaseFreesKeyForRetry() {
 	ctx := context.Background()
 
-	c1, err := s.store.Acquire(ctx, "evt:retry")
+	c1, err := s.store.TryAcquire(ctx, "evt:retry")
 	s.Require().NoError(err)
 	s.Require().NotNil(c1)
 
 	s.Require().NoError(c1.Release(ctx))
 
-	c2, err := s.store.Acquire(ctx, "evt:retry")
+	c2, err := s.store.TryAcquire(ctx, "evt:retry")
 	s.Require().NoError(err)
 	s.Require().NotNil(c2)
 }
@@ -98,7 +98,7 @@ func (s *StoreSuite) TestLegacyLockerHexTokenTreatedAsCompleted() {
 	// Legacy ember/redis.Locker wrote a 32-char hex token with the dedup TTL.
 	s.Require().NoError(s.mr.Set("ember:idem:evt:legacy", "0123456789abcdef0123456789abcdef"))
 
-	c, err := s.store.Acquire(ctx, "evt:legacy")
+	c, err := s.store.TryAcquire(ctx, "evt:legacy")
 	s.Require().NoError(err)
 	s.Nil(c)
 }
@@ -108,7 +108,7 @@ func (s *StoreSuite) TestCorruptEntryReturnsError() {
 
 	s.Require().NoError(s.mr.Set("ember:idem:evt:corrupt", "not-json-or-legacy-token"))
 
-	c, err := s.store.Acquire(ctx, "evt:corrupt")
+	c, err := s.store.TryAcquire(ctx, "evt:corrupt")
 	s.Require().Error(err)
 	s.Nil(c)
 }

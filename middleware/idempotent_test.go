@@ -25,7 +25,7 @@ type stubStore struct {
 	err   error
 }
 
-func (s *stubStore) Acquire(context.Context, string) (middleware.Lease, error) {
+func (s *stubStore) TryAcquire(context.Context, string) (middleware.Lease, error) {
 	return s.lease, s.err
 }
 

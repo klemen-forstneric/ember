@@ -87,7 +87,7 @@ func NewStore(client goredis.Cmdable, cfg Config) *Store {
 	return s
 }
 
-func (s *Store) Acquire(ctx context.Context, key string) (middleware.Lease, error) {
+func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, err
