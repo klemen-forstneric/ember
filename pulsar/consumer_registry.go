@@ -11,11 +11,6 @@ import (
 	"github.com/klemen-forstneric/ember"
 )
 
-const (
-	defaultReconnectInitialDelay = 1 * time.Second
-	defaultReconnectMaxDelay     = 30 * time.Second
-)
-
 // consumer is the slice of *pulsar.Consumer the Subscriber needs, plus
 // MaxDeliveries (the per-consumer retry budget the Subscriber stamps onto
 // events). The registry, not the Subscriber, interprets the Pulsar DLQ config
@@ -27,31 +22,6 @@ type consumer interface {
 	Close()
 	MaxDeliveries() (int, bool)
 }
-
-// closeLogInterceptor logs the underlying broker/SDK cause when pulsar-client-go
-// closes a consumer internally (err != nil), e.g. on a transient
-// AuthorizationError during a broker outage. User-initiated Close passes nil.
-type closeLogInterceptor struct {
-	topic        string
-	subscription string
-	logger       ember.LoggerCtx
-}
-
-func (*closeLogInterceptor) BeforeConsume(pulsar.ConsumerMessage)                   {}
-func (*closeLogInterceptor) OnAcknowledge(pulsar.Consumer, pulsar.MessageID)        {}
-func (*closeLogInterceptor) OnNegativeAcksSend(pulsar.Consumer, []pulsar.MessageID) {}
-
-func (i *closeLogInterceptor) OnConsumerClose(_ pulsar.Consumer, err error) {
-	if err != nil {
-		i.logger.Error(context.Background(), "Pulsar consumer closed unexpectedly", err,
-			"topic", i.topic, "subscription", i.subscription)
-	}
-}
-
-var (
-	_ pulsar.ConsumerInterceptor      = (*closeLogInterceptor)(nil)
-	_ pulsar.ConsumerCloseInterceptor = (*closeLogInterceptor)(nil)
-)
 
 // pulsarConsumer adapts a raw pulsar.Consumer to the consumer interface and
 // recreates it with exponential backoff if the SDK closes it unexpectedly
@@ -82,6 +52,11 @@ func newPulsarConsumer(
 	logger ember.LoggerCtx,
 	initialDelay, maxDelay time.Duration,
 ) (*pulsarConsumer, error) {
+	inner, err := client.Subscribe(opt)
+	if err != nil {
+		return nil, err
+	}
+
 	// MaxDeliveries is 1-based (same scale as the Subscriber's
 	// current_delivery), so it equals the broker's delivery cap before DLQ.
 	// With no DLQ there is no cap at all — flag it so the Subscriber omits
@@ -96,7 +71,7 @@ func newPulsarConsumer(
 	bo.MaxInterval = maxDelay
 
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &pulsarConsumer{
+	return &pulsarConsumer{
 		client:            client,
 		opt:               opt,
 		logger:            logger,
@@ -107,31 +82,13 @@ func newPulsarConsumer(
 		connectedAt:       time.Now(),
 		ctx:               ctx,
 		cancel:            cancel,
-	}
-
-	inner, err := c.subscribe()
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	c.inner = inner
-	return c, nil
-}
-
-func (c *pulsarConsumer) subscribe() (pulsar.Consumer, error) {
-	opt := c.opt
-	opt.Interceptors = append(pulsar.ConsumerInterceptors(nil), c.opt.Interceptors...)
-	opt.Interceptors = append(opt.Interceptors, &closeLogInterceptor{
-		topic:        c.opt.Topic,
-		subscription: c.opt.SubscriptionName,
-		logger:       c.logger,
-	})
-	return c.client.Subscribe(opt)
+		inner:             inner,
+	}, nil
 }
 
 func (c *pulsarConsumer) MaxDeliveries() (int, bool) { return c.maxDeliveries, c.capped }
 
-func (c *pulsarConsumer) current() pulsar.Consumer {
+func (c *pulsarConsumer) consumer() pulsar.Consumer {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.inner
@@ -144,7 +101,7 @@ func (c *pulsarConsumer) Receive(ctx context.Context) (pulsar.Message, error) {
 	defer stopWatch()
 
 	for {
-		cur := c.current()
+		cur := c.consumer()
 		if cur == nil {
 			return nil, context.Canceled
 		}
@@ -157,6 +114,9 @@ func (c *pulsarConsumer) Receive(ctx context.Context) (pulsar.Message, error) {
 		if recvCtx.Err() != nil {
 			return nil, recvCtx.Err()
 		}
+
+		c.logger.Error(recvCtx, "Pulsar consumer closed unexpectedly, reconnecting", err,
+			"topic", c.opt.Topic, "subscription", c.opt.SubscriptionName)
 
 		if time.Since(c.connectedAt) >= c.reconnectMaxDelay {
 			c.bo.Reset()
@@ -177,7 +137,7 @@ func (c *pulsarConsumer) reconnect(ctx context.Context) error {
 			return ctx.Err()
 		}
 
-		next, err := c.subscribe()
+		next, err := c.client.Subscribe(c.opt)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -208,14 +168,14 @@ func (c *pulsarConsumer) reconnect(ctx context.Context) error {
 }
 
 func (c *pulsarConsumer) Ack(msg pulsar.Message) error {
-	if cur := c.current(); cur != nil {
+	if cur := c.consumer(); cur != nil {
 		return cur.Ack(msg)
 	}
 	return nil
 }
 
 func (c *pulsarConsumer) Nack(msg pulsar.Message) {
-	if cur := c.current(); cur != nil {
+	if cur := c.consumer(); cur != nil {
 		cur.Nack(msg)
 	}
 }
@@ -266,8 +226,8 @@ func NewConsumerRegistry(
 	return &ConsumerRegistry{
 		client:                client,
 		logger:                logger,
-		reconnectInitialDelay: defaultReconnectInitialDelay,
-		reconnectMaxDelay:     defaultReconnectMaxDelay,
+		reconnectInitialDelay: 1 * time.Second,
+		reconnectMaxDelay:     30 * time.Second,
 		config:                config,
 		consumers:             map[string][]consumer{},
 	}
@@ -303,6 +263,7 @@ func (r *ConsumerRegistry) Get(_ context.Context, subscription string) ([]consum
 	}
 
 	consumers := make([]consumer, 0, len(opts))
+
 	committed := false
 	defer func() {
 		if !committed {

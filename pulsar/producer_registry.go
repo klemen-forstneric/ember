@@ -42,7 +42,7 @@ func newPulsarProducer(client pulsar.Client, opt pulsar.ProducerOptions) (*pulsa
 	}, nil
 }
 
-func (p *pulsarProducer) current() (pulsar.Producer, error) {
+func (p *pulsarProducer) producer() (pulsar.Producer, error) {
 	p.mu.RLock()
 	if p.closed {
 		p.mu.RUnlock()
@@ -103,7 +103,7 @@ func (p *pulsarProducer) reset(dead pulsar.Producer) {
 }
 
 func (p *pulsarProducer) SendAsync(ctx context.Context, msg *pulsar.ProducerMessage, cb func(pulsar.MessageID, *pulsar.ProducerMessage, error)) {
-	cur, err := p.current()
+	cur, err := p.producer()
 	if err != nil {
 		cb(nil, msg, err)
 		return

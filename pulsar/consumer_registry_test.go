@@ -64,27 +64,6 @@ func (c *fakePulsarConsumer) ackCount() int {
 	return c.acked
 }
 
-// recordingLogger captures Error calls for asserting close-interceptor logging.
-type recordingLogger struct {
-	mu     sync.Mutex
-	errors []error
-}
-
-func (l *recordingLogger) Debug(context.Context, string, ...any) {}
-func (l *recordingLogger) Info(context.Context, string, ...any)  {}
-func (l *recordingLogger) Warn(context.Context, string, ...any)  {}
-func (l *recordingLogger) Error(_ context.Context, _ string, err error, _ ...any) {
-	l.mu.Lock()
-	l.errors = append(l.errors, err)
-	l.mu.Unlock()
-}
-
-func (l *recordingLogger) loggedErrors() []error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]error(nil), l.errors...)
-}
-
 type ConsumerRegistrySuite struct {
 	suite.Suite
 	client *mockPulsarClient
@@ -105,51 +84,15 @@ func (s *ConsumerRegistrySuite) newRegistry(config map[string][]pulsar.ConsumerO
 
 func (s *ConsumerRegistrySuite) TestRegisteredSubscriptionSubscribesWithItsOptions() {
 	c := newFakePulsarConsumer()
-	var gotOpts pulsar.ConsumerOptions
-	s.client.On("Subscribe", mock.Anything).Run(func(args mock.Arguments) {
-		gotOpts = args.Get(0).(pulsar.ConsumerOptions)
-	}).Return(c, nil)
+	opts := pulsar.ConsumerOptions{Topic: "ws.c1", SubscriptionName: "pod-1", Type: pulsar.Exclusive}
+	s.client.On("Subscribe", opts).Return(c, nil)
 	r := s.newRegistry(nil, nil)
 
-	opts := pulsar.ConsumerOptions{Topic: "ws.c1", SubscriptionName: "pod-1", Type: pulsar.Exclusive}
 	r.Register("ws.c1", opts)
 	consumers, err := r.Get(context.Background(), "ws.c1")
 
 	s.Require().NoError(err)
 	s.Len(consumers, 1)
-	s.Equal("ws.c1", gotOpts.Topic)
-	s.Equal("pod-1", gotOpts.SubscriptionName)
-	s.Equal(pulsar.Exclusive, gotOpts.Type)
-	s.Len(gotOpts.Interceptors, 1)
-	_, ok := gotOpts.Interceptors[0].(pulsar.ConsumerCloseInterceptor)
-	s.True(ok, "registry installs a ConsumerCloseInterceptor")
-	s.Empty(opts.Interceptors, "caller options slice is not mutated")
-}
-
-func (s *ConsumerRegistrySuite) TestCloseInterceptorLogsUnexpectedCauseOnly() {
-	c := newFakePulsarConsumer()
-	var gotOpts pulsar.ConsumerOptions
-	s.client.On("Subscribe", mock.Anything).Run(func(args mock.Arguments) {
-		gotOpts = args.Get(0).(pulsar.ConsumerOptions)
-	}).Return(c, nil)
-	log := &recordingLogger{}
-	r := s.newRegistry(map[string][]pulsar.ConsumerOptions{
-		"orders": {{Topic: "orders", SubscriptionName: "sub"}},
-	}, log)
-
-	_, err := r.Get(context.Background(), "orders")
-	s.Require().NoError(err)
-
-	// User-initiated Close passes nil — should not log an error.
-	gotOpts.Interceptors.OnConsumerClose(c, nil)
-	s.Empty(log.loggedErrors())
-
-	// Unexpected broker close passes the underlying error — logged.
-	cause := errors.New("AuthorizationError: Exception occurred while trying to authorize lookup")
-	gotOpts.Interceptors.OnConsumerClose(c, cause)
-	errs := log.loggedErrors()
-	s.Require().Len(errs, 1)
-	s.ErrorIs(errs[0], cause)
 }
 
 func (s *ConsumerRegistrySuite) TestReleaseClosesTheConsumersAndForgetsTheSubscription() {
