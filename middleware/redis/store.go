@@ -16,9 +16,6 @@ import (
 )
 
 const (
-	defaultInflightTTL  = 30 * time.Second
-	defaultCompletedTTL = 24 * time.Hour
-
 	inflightPrefix = "inflight:"
 	completedValue = "done"
 )
@@ -72,10 +69,10 @@ func NewStore(client goredis.Cmdable, cfg Config) *Store {
 		completedTTL: cfg.CompletedTTL,
 	}
 	if s.inflightTTL <= 0 {
-		s.inflightTTL = defaultInflightTTL
+		s.inflightTTL = 30 * time.Second
 	}
 	if s.completedTTL <= 0 {
-		s.completedTTL = defaultCompletedTTL
+		s.completedTTL = 24 * time.Hour
 	}
 	return s
 }
