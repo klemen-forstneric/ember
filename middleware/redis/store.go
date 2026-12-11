@@ -108,7 +108,12 @@ func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, e
 
 	previous, err := s.client.SetArgs(ctx, fullKey, inflight, args).Result()
 	if errors.Is(err, goredis.Nil) {
-		return &lease{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
+		return &lease{
+			client:       s.client,
+			key:          fullKey,
+			inflight:     string(inflight),
+			completedTTL: s.completedTTL,
+		}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("ember/middleware/redis: acquire: %w", err)
@@ -128,7 +133,12 @@ func (s *Store) TryAcquire(ctx context.Context, key string) (middleware.Lease, e
 
 	switch {
 	case e.Status == statusInflight && e.Nonce == nonce:
-		return &lease{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
+		return &lease{
+			client:       s.client,
+			key:          fullKey,
+			inflight:     string(inflight),
+			completedTTL: s.completedTTL,
+		}, nil
 	case e.Status == statusInflight:
 		return nil, middleware.ErrEventInFlight
 	case e.Status == statusDone:
