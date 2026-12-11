@@ -16,13 +16,28 @@ type Lock = ember.Lock
 
 type Locker = ember.Locker
 
-type EventClaim = ember.EventClaim
+// Claim represents an owned in-flight lease on an event idempotency key.
+type Claim interface {
+	Complete(ctx context.Context) error
+	Release(ctx context.Context) error
+}
 
-type EventIdempotencyStore = ember.EventIdempotencyStore
+// IdempotencyStore separates short in-flight leases from completed dedup
+// markers so an ungraceful worker crash expires quickly instead of skipping
+// redeliveries for the full dedup window.
+//
+// Claim returns:
+//   - (claim, nil) when the caller acquired the lease and must call Complete on
+//     success or Release on failure;
+//   - (nil, nil) when the event was already completed and should be skipped;
+//   - (nil, ErrEventInFlight) when another worker currently holds the lease.
+type IdempotencyStore interface {
+	Claim(ctx context.Context, key string) (Claim, error)
+}
 
 // Idempotent deduplicates events using a single-TTL Locker.
 //
-// Deprecated: use IdempotentStore with a two-phase EventIdempotencyStore so an
+// Deprecated: use IdempotentStore with a two-phase IdempotencyStore so an
 // ungraceful worker crash expires after a short in-flight lease instead of
 // skipping redeliveries for the full dedup window.
 func Idempotent(keyPrefix string, locker Locker, l ember.LoggerCtx) ember.SubscriptionMiddleware {
@@ -66,23 +81,22 @@ func Idempotent(keyPrefix string, locker Locker, l ember.LoggerCtx) ember.Subscr
 // lease returns ErrEventInFlight (so duplicate deliveries nack instead of
 // acking while work is still running, and a crashed worker's lease expires
 // quickly), while completed events are marked done for the full dedup window.
-func IdempotentStore(keyPrefix string, store EventIdempotencyStore, l ember.LoggerCtx) ember.SubscriptionMiddleware {
+func IdempotentStore(keyPrefix string, store IdempotencyStore, l ember.LoggerCtx) ember.SubscriptionMiddleware {
 	return func(next ember.HandleFunc) ember.HandleFunc {
 		return func(ctx context.Context, e *ember.ReceivedEvent) error {
 			key := keyPrefix + "_" + e.ID
 
-			claim, status, err := store.Claim(ctx, key)
+			claim, err := store.Claim(ctx, key)
+			if errors.Is(err, ErrEventInFlight) {
+				return ErrEventInFlight
+			}
 			if err != nil {
 				l.Error(ctx, "Failed to claim event idempotency key", err, "event_id", e.ID, "key", key)
 				return ErrLockerUnavailable
 			}
-
-			switch status {
-			case ember.EventCompleted:
+			if claim == nil {
 				l.Info(ctx, "Skipping already handled event", "event_id", e.ID, "key", key)
 				return nil
-			case ember.EventInFlight:
-				return ErrEventInFlight
 			}
 
 			handled := false
