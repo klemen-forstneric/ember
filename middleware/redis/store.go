@@ -37,7 +37,7 @@ return 0
 
 // releaseScript deletes the key only if it still holds our exact inflight
 // entry, so a holder whose lease already expired cannot delete another
-// worker's claim or completed marker.
+// worker's lease or completed marker.
 var releaseScript = goredis.NewScript(`
 if redis.call("get", KEYS[1]) == ARGV[1] then
 	return redis.call("del", KEYS[1])
@@ -87,7 +87,7 @@ func NewStore(client goredis.Cmdable, cfg Config) *Store {
 	return s
 }
 
-func (s *Store) Claim(ctx context.Context, key string) (middleware.Lease, error) {
+func (s *Store) Acquire(ctx context.Context, key string) (middleware.Lease, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, err
@@ -111,7 +111,7 @@ func (s *Store) Claim(ctx context.Context, key string) (middleware.Lease, error)
 		return &lease{client: s.client, key: fullKey, inflight: string(inflight), completedTTL: s.completedTTL}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("ember/middleware/redis: claim: %w", err)
+		return nil, fmt.Errorf("ember/middleware/redis: acquire: %w", err)
 	}
 
 	var e entry
