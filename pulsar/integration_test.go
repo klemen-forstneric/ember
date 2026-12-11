@@ -378,7 +378,7 @@ func TestStopAcksTheEventItWasHandling(t *testing.T) {
 			Type:                        pulsar.Shared,
 			SubscriptionInitialPosition: pulsar.SubscriptionPositionEarliest,
 		}},
-	})
+	}, ember.NopLogger)
 	sub := blockingSubscription{
 		started: make(chan struct{}),
 		release: make(chan struct{}),
@@ -418,4 +418,106 @@ func TestStopAcksTheEventItWasHandling(t *testing.T) {
 	defer cancel()
 	msg, err := again.Receive(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded, "the event came back: %v", msg)
+}
+
+type chanSubscription struct {
+	name string
+	got  chan int
+}
+
+func (s chanSubscription) Name() string { return s.name }
+func (s chanSubscription) Handle(_ context.Context, e *ember.ReceivedEvent) error {
+	s.got <- e.Event.(*bumped).N
+	return nil
+}
+
+func TestConsumerRecoversAfterSDKClose(t *testing.T) {
+	client := connectTestPulsar(t)
+	topic := fmt.Sprintf("persistent://public/default/ember-consumer-recover-%d", time.Now().UnixNano())
+	consumers := NewConsumerRegistry(client, map[string][]pulsar.ConsumerOptions{
+		"recover": {{
+			Topic:                       topic,
+			SubscriptionName:            "recover",
+			Type:                        pulsar.Shared,
+			SubscriptionInitialPosition: pulsar.SubscriptionPositionEarliest,
+		}},
+	}, ember.NopLogger)
+	consumers.reconnectInitialDelay = 50 * time.Millisecond
+	consumers.reconnectMaxDelay = 200 * time.Millisecond
+
+	sub := chanSubscription{name: "recover", got: make(chan int, 4)}
+	s := ember.NewSubscriber(emberjson.NewEventMarshaler(&bumped{}), NewSubscriber(consumers, ember.NopLogger), ember.NewSerialConsumer(), ember.NopLogger)
+	require.NoError(t, s.Subscribe(context.Background(), sub))
+	defer s.Stop()
+
+	producers := NewProducerRegistry(client, map[string]string{"Bumped": topic})
+	defer producers.Close()
+	pub := NewPublisher(producers, 0)
+
+	require.NoError(t, pub.Publish(context.Background(), []ember.EventEnvelope{seqEnvelope("e1", 1)}))
+	select {
+	case n := <-sub.got:
+		require.Equal(t, 1, n)
+	case <-time.After(testPulsarTimeout):
+		t.Fatal("timed out waiting for initial event")
+	}
+
+	// Force-close the underlying SDK consumer, reproducing pulsar-client-go's
+	// closeWithCause state (closeCh closed while messageCh stays open).
+	consumers.mu.Lock()
+	pc := consumers.consumers["recover"][0].(*pulsarConsumer)
+	consumers.mu.Unlock()
+	pc.consumer().Close()
+
+	require.NoError(t, pub.Publish(context.Background(), []ember.EventEnvelope{seqEnvelope("e1", 2)}))
+	select {
+	case n := <-sub.got:
+		require.Equal(t, 2, n)
+	case <-time.After(testPulsarTimeout):
+		t.Fatal("timed out waiting for event after consumer reconnect")
+	}
+}
+
+func TestProducerRecoversAfterSDKClose(t *testing.T) {
+	client := connectTestPulsar(t)
+	topic := fmt.Sprintf("persistent://public/default/ember-producer-recover-%d", time.Now().UnixNano())
+
+	reader, err := client.Subscribe(pulsar.ConsumerOptions{
+		Topic:                       topic,
+		SubscriptionName:            "verify",
+		Type:                        pulsar.Shared,
+		SubscriptionInitialPosition: pulsar.SubscriptionPositionEarliest,
+	})
+	require.NoError(t, err)
+	defer reader.Close()
+
+	producers := NewProducerRegistry(client, map[string]string{"Bumped": topic})
+	defer producers.Close()
+	pub := NewPublisher(producers, 0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), testPulsarTimeout)
+	defer cancel()
+
+	require.NoError(t, pub.Publish(ctx, []ember.EventEnvelope{seqEnvelope("e1", 1)}))
+	msg, err := reader.Receive(ctx)
+	require.NoError(t, err)
+	require.NoError(t, reader.Ack(msg))
+
+	// Force-close the underlying SDK producer.
+	producers.mu.Lock()
+	pp := producers.producers[topic].p.(*pulsarProducer)
+	producers.mu.Unlock()
+	inner, err := pp.producer()
+	require.NoError(t, err)
+	inner.Close()
+
+	// First publish observes ErrProducerClosed and resets the inner handle.
+	err = pub.Publish(ctx, []ember.EventEnvelope{seqEnvelope("e1", 2)})
+	require.ErrorIs(t, err, pulsar.ErrProducerClosed)
+
+	// Next publish lazily recreates the SDK producer and succeeds.
+	require.NoError(t, pub.Publish(ctx, []ember.EventEnvelope{seqEnvelope("e1", 2)}))
+	msg, err = reader.Receive(ctx)
+	require.NoError(t, err)
+	require.NoError(t, reader.Ack(msg))
 }

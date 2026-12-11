@@ -2,6 +2,7 @@ package pulsar
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
@@ -126,21 +127,32 @@ func (m *mockProducerRegistry) Close() error {
 	return m.Called().Error(0)
 }
 
-// mockConsumer is a testify mock for the consumer interface. Chan is
-// channel-backed (the standard testify pattern for a streaming method): tests
-// push onto in to drive delivery. Ack/Nack/MaxDeliveries go through mock.Mock;
-// callCount reports how many times a method was invoked.
+// mockConsumer is a testify mock for the consumer interface. Receive is
+// channel-backed: tests push onto in to drive delivery, and closing in makes
+// Receive return receiveErr (defaulting to a closed-consumer error).
 type mockConsumer struct {
 	mock.Mock
-	in chan pulsar.ConsumerMessage
+	in         chan pulsar.Message
+	receiveErr error
 }
 
 func newMockConsumer() *mockConsumer {
-	return &mockConsumer{in: make(chan pulsar.ConsumerMessage, 8)}
+	return &mockConsumer{
+		in:         make(chan pulsar.Message, 8),
+		receiveErr: errors.New("consumer closed"),
+	}
 }
 
-func (m *mockConsumer) Chan() <-chan pulsar.ConsumerMessage {
-	return m.in
+func (m *mockConsumer) Receive(ctx context.Context) (pulsar.Message, error) {
+	select {
+	case msg, ok := <-m.in:
+		if !ok {
+			return nil, m.receiveErr
+		}
+		return msg, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (m *mockConsumer) Ack(msg pulsar.Message) error {

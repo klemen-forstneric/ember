@@ -30,24 +30,28 @@ type Subscriber struct {
 	registry consumerRegistry
 	logger   ember.LoggerCtx
 
-	shutdown chan struct{}
-	wg       sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 
 	mu   sync.Mutex
 	subs map[string]*subscription
 }
 
-// subscription is one name's pumps; closing done stops them and closes its channel.
+// subscription is one name's pumps; canceling ctx stops them and closes its channel.
 type subscription struct {
-	done chan struct{}
-	wg   sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 func NewSubscriber(r consumerRegistry, l ember.LoggerCtx) *Subscriber {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Subscriber{
 		registry: r,
 		logger:   l,
-		shutdown: make(chan struct{}),
+		ctx:      ctx,
+		cancel:   cancel,
 		subs:     map[string]*subscription{},
 	}
 }
@@ -58,12 +62,14 @@ func (s *Subscriber) Subscribe(ctx context.Context, name string) (<-chan ember.A
 		s.mu.Unlock()
 		return nil, fmt.Errorf("already subscribed to %q", name)
 	}
-	sub := &subscription{done: make(chan struct{})}
+	subCtx, subCancel := context.WithCancel(s.ctx)
+	sub := &subscription{ctx: subCtx, cancel: subCancel}
 	s.subs[name] = sub
 	s.mu.Unlock()
 
 	consumers, err := s.registry.Get(ctx, name)
 	if err != nil {
+		subCancel()
 		s.mu.Lock()
 		delete(s.subs, name)
 		s.mu.Unlock()
@@ -80,59 +86,54 @@ func (s *Subscriber) Subscribe(ctx context.Context, name string) (<-chan ember.A
 			defer sub.wg.Done()
 
 			for {
-				select {
-				case msg, ok := <-c.Chan():
-					if !ok {
-						return
-					}
-					var m message
-					if err := json.Unmarshal(msg.Payload(), &m); err != nil {
-						s.logger.Error(ctx, "Could not unmarshal the message", err)
-						c.Nack(msg)
-						continue
-					}
-
-					metadata := m.Metadata
-					if metadata == nil {
-						metadata = make(ember.Metadata)
-					}
-
-					metadata[MetadataKeyCorrelationID] = m.CorrelationID
-					metadata[ember.MetadataKeyCurrentDelivery] = int(msg.RedeliveryCount() + 1)
-					if v, ok := c.MaxDeliveries(); ok {
-						metadata[ember.MetadataKeyMaxDeliveries] = v
-					}
-
-					envelope := ember.AckableEventEnvelope{
-						EventEnvelope: ember.EventEnvelope{
-							ID:          m.ID,
-							EntityID:    m.EntityID,
-							OrderingKey: msg.Key(),
-							Event: &ember.MarshaledEvent{
-								Type: m.Type,
-								Data: m.Data,
-							},
-							Metadata:  metadata,
-							Timestamp: m.PublishedAt,
-						},
-						Ack: func() {
-							if err := c.Ack(msg); err != nil {
-								s.logger.Error(ctx, "Could not acknowledge the event", err)
-							}
-						},
-						Nack: func() { c.Nack(msg) },
-					}
-
-					select {
-					case out <- envelope:
-					case <-s.shutdown:
-						return
-					case <-sub.done:
-						return
-					}
-				case <-s.shutdown:
+				// Receive retries unexpected broker closes indefinitely; an error
+				// only occurs when this subscription or registry is shut down.
+				msg, err := c.Receive(sub.ctx)
+				if err != nil {
 					return
-				case <-sub.done:
+				}
+
+				var m message
+				if err := json.Unmarshal(msg.Payload(), &m); err != nil {
+					s.logger.Error(ctx, "Could not unmarshal the message", err)
+					c.Nack(msg)
+					continue
+				}
+
+				metadata := m.Metadata
+				if metadata == nil {
+					metadata = make(ember.Metadata)
+				}
+
+				metadata[MetadataKeyCorrelationID] = m.CorrelationID
+				metadata[ember.MetadataKeyCurrentDelivery] = int(msg.RedeliveryCount() + 1)
+				if v, ok := c.MaxDeliveries(); ok {
+					metadata[ember.MetadataKeyMaxDeliveries] = v
+				}
+
+				envelope := ember.AckableEventEnvelope{
+					EventEnvelope: ember.EventEnvelope{
+						ID:          m.ID,
+						EntityID:    m.EntityID,
+						OrderingKey: msg.Key(),
+						Event: &ember.MarshaledEvent{
+							Type: m.Type,
+							Data: m.Data,
+						},
+						Metadata:  metadata,
+						Timestamp: m.PublishedAt,
+					},
+					Ack: func() {
+						if err := c.Ack(msg); err != nil {
+							s.logger.Error(ctx, "Could not acknowledge the event", err)
+						}
+					},
+					Nack: func() { c.Nack(msg) },
+				}
+
+				select {
+				case out <- envelope:
+				case <-sub.ctx.Done():
 					return
 				}
 			}
@@ -158,7 +159,7 @@ func (s *Subscriber) Unsubscribe(name string) error {
 		return fmt.Errorf("not subscribed to %q", name)
 	}
 
-	close(sub.done)
+	sub.cancel()
 	sub.wg.Wait() // the pumps stop reading before their consumers close
 	s.registry.Release(name)
 	return nil
@@ -167,7 +168,7 @@ func (s *Subscriber) Unsubscribe(name string) error {
 func (s *Subscriber) Stop() {
 	ctx := context.Background()
 
-	close(s.shutdown)
+	s.cancel()
 	s.wg.Wait()
 	if err := s.registry.Close(); err != nil {
 		s.logger.Error(ctx, "Could not close consumer registry", err)
