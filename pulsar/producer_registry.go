@@ -4,26 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/apache/pulsar-client-go/pulsar"
 )
 
-// producer is the narrow slice of *pulsar.Producer the Publisher needs.
-// Close() is void to match the SDK, so *pulsar.Producer satisfies this directly.
-type producer interface {
-	SendAsync(context.Context, *pulsar.ProducerMessage, func(pulsar.MessageID, *pulsar.ProducerMessage, error))
-	Close()
-}
-
-// pulsarProducer adapts a raw pulsar.Producer and recreates it on the next send
-// if the SDK closes it with a fatal error (e.g. ProducerClosed, TopicNotFound,
-// TopicTerminated, ProducerFenced).
+// pulsarProducer
 type pulsarProducer struct {
 	client pulsar.Client
 	opt    pulsar.ProducerOptions
 
-	createMu sync.Mutex // serializes lazy recreations without blocking Close
+	recreateMu sync.Mutex
 
 	mu     sync.RWMutex
 	inner  pulsar.Producer
@@ -42,6 +34,7 @@ func newPulsarProducer(client pulsar.Client, opt pulsar.ProducerOptions) (*pulsa
 	}, nil
 }
 
+//nolint:ireturn // the Pulsar client only exposes an interface
 func (p *pulsarProducer) producer() (pulsar.Producer, error) {
 	p.mu.RLock()
 	if p.closed {
@@ -55,8 +48,8 @@ func (p *pulsarProducer) producer() (pulsar.Producer, error) {
 	}
 	p.mu.RUnlock()
 
-	p.createMu.Lock()
-	defer p.createMu.Unlock()
+	p.recreateMu.Lock()
+	defer p.recreateMu.Unlock()
 
 	p.mu.RLock()
 	if p.closed {
@@ -133,44 +126,32 @@ func (p *pulsarProducer) Close() {
 }
 
 func isProducerClosed(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, pulsar.ErrProducerClosed) {
-		return true
-	}
-	var pe *pulsar.Error
-	if !errors.As(err, &pe) {
-		return false
-	}
-	switch pe.Result() {
-	case pulsar.ProducerClosed,
+	fatal := []pulsar.Result{
+		pulsar.ProducerClosed,
 		pulsar.AlreadyClosedError,
 		pulsar.TopicNotFound,
 		pulsar.TopicTerminated,
-		pulsar.ProducerFenced:
-		return true
-	default:
-		return false
+		pulsar.ProducerFenced,
 	}
+	if e, ok := errors.AsType[*pulsar.Error](err); ok && slices.Contains(fatal, e.Result()) {
+		return true
+	}
+	return errors.Is(err, pulsar.ErrProducerClosed)
 }
 
-// ProducerRegistry routes event types to topics and lazily creates +
-// caches one *pulsarProducer per topic. Producers for different topics are
-// created concurrently.
+// ProducerRegistry
 type ProducerRegistry struct {
 	client pulsar.Client
-	routes map[string]string // eventType -> topic
+	routes map[string]string
 
 	mu        sync.Mutex
-	producers map[string]*producerEntry // topic -> producer
+	producers map[string]*producerEntry
 }
 
-// producerEntry is one topic's producer; ready closes once creation finished,
-// after which p and err are fixed.
+// producerEntry
 type producerEntry struct {
 	ready chan struct{}
-	p     producer
+	p     *pulsarProducer
 	err   error
 }
 
@@ -182,10 +163,7 @@ func NewProducerRegistry(client pulsar.Client, routes map[string]string) *Produc
 	}
 }
 
-// Get ignores ctx: the pulsar-client-go CreateProducer API takes only
-// options, so there is nothing to thread it into. The parameter is kept for
-// interface symmetry and forward compatibility.
-func (r *ProducerRegistry) Get(_ context.Context, eventType string) (producer, error) {
+func (r *ProducerRegistry) Get(ctx context.Context, eventType string) (*pulsarProducer, error) {
 	topic, ok := r.routes[eventType]
 	if !ok {
 		return nil, fmt.Errorf("no topic configured for event type %q", eventType)
@@ -193,30 +171,37 @@ func (r *ProducerRegistry) Get(_ context.Context, eventType string) (producer, e
 
 	r.mu.Lock()
 	e, ok := r.producers[topic]
-	if ok {
-		r.mu.Unlock()
-		<-e.ready
-		return e.p, e.err
+	if !ok {
+		e = &producerEntry{ready: make(chan struct{})}
+		r.producers[topic] = e
+		go r.create(topic, e)
 	}
-	e = &producerEntry{ready: make(chan struct{})}
-	r.producers[topic] = e
 	r.mu.Unlock()
 
-	// Created outside the lock: a slow topic must not hold up the other topics' sends.
-	opt := pulsar.ProducerOptions{
+	select {
+	case <-e.ready:
+		return e.p, e.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *ProducerRegistry) create(topic string, e *producerEntry) {
+	defer close(e.ready)
+
+	p, err := newPulsarProducer(r.client, pulsar.ProducerOptions{
 		Topic:              topic,
 		BatcherBuilderType: pulsar.KeyBasedBatchBuilder,
 		MessageRouter:      route,
-	}
-	e.p, e.err = newPulsarProducer(r.client, opt)
-	if e.err != nil {
-		e.err = fmt.Errorf("could not create producer for topic %q: %w", topic, e.err)
+	})
+	if err != nil {
+		e.err = fmt.Errorf("could not create producer for topic %q: %w", topic, err)
 		r.mu.Lock()
-		delete(r.producers, topic) // the next Get retries
+		delete(r.producers, topic)
 		r.mu.Unlock()
+		return
 	}
-	close(e.ready)
-	return e.p, e.err
+	e.p = p
 }
 
 func (r *ProducerRegistry) Close() error {

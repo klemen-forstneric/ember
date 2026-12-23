@@ -143,7 +143,6 @@ func (s *PublisherSuite) TestBestEffortStageDefersDelivery() {
 	s.Require().NoError(d(s.ctx))
 }
 
-// mixedPublisher sends Frame events best effort and every other event through the outbox.
 func (s *PublisherSuite) mixedPublisher() *Publisher {
 	return NewPublisher(stubIDer{id: "evt-1"}, NopMetadataGetter{}, s.marshaler,
 		WithAtLeastOnce(s.repo),
@@ -151,14 +150,12 @@ func (s *PublisherSuite) mixedPublisher() *Publisher {
 	)
 }
 
-// marshals makes each event marshal to its own type.
 func (s *PublisherSuite) marshals(events ...fakeEvent) {
 	for _, e := range events {
 		s.marshaler.On("Marshal", mock.Anything, e).Return(&MarshaledEvent{Type: e.typ, Data: []byte(`{}`)}, nil)
 	}
 }
 
-// indexes returns the emit indexes of envelopes, in the order given.
 func indexes(envs []EventEnvelope) []int {
 	var out []int
 	for _, e := range envs {
@@ -303,6 +300,41 @@ func (s *PublisherSuite) TestOrderingKeyDefaultsToTheEntityID() {
 
 	s.Require().Len(got, 1)
 	s.Equal("A", got[0].OrderingKey)
+}
+
+func (s *PublisherSuite) TestEventIDComesFromTheEvent() {
+	evt := identifiedEvent{
+		fakeEvent: fakeEvent{entityID: "A", typ: "Created"},
+		id:        "evt-from-request",
+	}
+	s.marshaler.On("Marshal", mock.Anything, evt).
+		Return(&MarshaledEvent{Type: "Created", Data: []byte(`{}`)}, nil)
+
+	var got []EventEnvelope
+	s.repo.On("Save", mock.Anything, mock.Anything).Return(nil).
+		Run(func(args mock.Arguments) { got = append(got, args.Get(1).([]EventEnvelope)...) })
+
+	p := s.atLeastOncePublisher()
+	s.Require().NoError(p.Publish(s.ctx, evt))
+	s.Require().NoError(p.Publish(s.ctx, evt))
+
+	s.Require().Len(got, 2)
+	s.Equal([]string{"evt-from-request", "evt-from-request"}, []string{got[0].ID, got[1].ID})
+}
+
+func (s *PublisherSuite) TestAnEmptyEventIDGetsAGeneratedOne() {
+	evt := identifiedEvent{fakeEvent: fakeEvent{entityID: "A", typ: "Created"}}
+	s.marshaler.On("Marshal", mock.Anything, evt).
+		Return(&MarshaledEvent{Type: "Created", Data: []byte(`{}`)}, nil)
+
+	var got []EventEnvelope
+	s.repo.On("Save", mock.Anything, mock.Anything).Return(nil).Once().
+		Run(func(args mock.Arguments) { got = args.Get(1).([]EventEnvelope) })
+
+	s.Require().NoError(s.atLeastOncePublisher().Publish(s.ctx, evt))
+
+	s.Require().Len(got, 1)
+	s.NotEmpty(got[0].ID)
 }
 
 func (s *PublisherSuite) TestPublishNoEventsIsNoop() {

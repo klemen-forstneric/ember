@@ -36,6 +36,7 @@ func twoEnvelopes(eventType string) []ember.EventEnvelope {
 	return e
 }
 
+// PublisherSuite
 type PublisherSuite struct {
 	suite.Suite
 	reg *mockProducerRegistry
@@ -63,7 +64,6 @@ func (s *PublisherSuite) TestRoutesByEventType() {
 	s.Equal("e1", sent[0].Key)
 }
 
-// Key_Shared and the partition router both hash the message key.
 func (s *PublisherSuite) TestKeysTheMessageByTheOrderingKey() {
 	prod := &mockProducer{}
 	prod.On("SendAsync", mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -87,15 +87,14 @@ func (s *PublisherSuite) TestUnmappedTypeErrors() {
 	s.Error(err)
 }
 
-func (s *PublisherSuite) TestMissingCorrelationIDErrors() {
+func (s *PublisherSuite) TestMissingCorrelationIDErrorsBeforeResolvingAProducer() {
 	p := NewPublisher(s.reg, 0)
 
 	e := envelope("order.created", "e1")
-	e[0].Metadata = ember.Metadata{} // no correlation id
+	e[0].Metadata = ember.Metadata{}
 
 	err := p.Publish(context.Background(), e)
 	s.Error(err)
-	// Validation happens before any producer is resolved.
 	s.reg.AssertNotCalled(s.T(), "Get")
 }
 
@@ -137,12 +136,22 @@ func (s *PublisherSuite) TestFullySuccessfulBatchReturnsNil() {
 func (s *PublisherSuite) TestOversizedEnvelopeRejectedBeforeAnySend() {
 	prod := &mockProducer{}
 	s.reg.On("Get", mock.Anything, "order.created").Return(prod, nil)
-	p := NewPublisher(s.reg, 10) // 10-byte max, well under the marshaled envelope size
+	belowEnvelopeSize := 10
+	p := NewPublisher(s.reg, belowEnvelopeSize)
 
 	err := p.Publish(context.Background(), envelope("order.created", "e1"))
 
 	s.Error(err)
 	prod.AssertNotCalled(s.T(), "SendAsync")
+}
+
+func (s *PublisherSuite) TestStopsWaitingForTheBrokerWhenTheContextEnds() {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.reg.On("Get", mock.Anything, "order.created").Return(unackedProducer{onSend: cancel}, nil)
+
+	err := NewPublisher(s.reg, 0).Publish(ctx, envelope("order.created", "e1"))
+
+	s.ErrorIs(err, context.Canceled)
 }
 
 func (s *PublisherSuite) TestEmptyIsNoop() {
