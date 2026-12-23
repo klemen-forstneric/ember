@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
+// ProducerRegistrySuite
 type ProducerRegistrySuite struct {
 	suite.Suite
 	client *mockPulsarClient
@@ -134,30 +136,43 @@ func (s *ProducerRegistrySuite) TestSlowCreationDoesNotHoldUpOtherTopics() {
 	s.NoError(<-slowDone)
 }
 
-func (s *ProducerRegistrySuite) TestConcurrentGetsForOneTopicCreateOneProducer() {
-	started, release := make(chan struct{}), make(chan struct{})
-	s.client.On("CreateProducer", mock.Anything).Run(func(mock.Arguments) { close(started); <-release }).Return(nil, nil).Once()
-	r := NewProducerRegistry(s.client, map[string]string{"Delta": "ws"})
-	ctx := context.Background()
+func (s *ProducerRegistrySuite) TestStopsWaitingForASlowCreationWhenTheContextEnds() {
+	ctx, cancel := context.WithCancel(context.Background())
+	release := make(chan struct{})
+	s.client.On("CreateProducer", mock.Anything).Run(func(mock.Arguments) { cancel(); <-release }).Return(nil, nil).Once()
+	r := NewProducerRegistry(s.client, map[string]string{"Created": "topic-a"})
 
-	var wg sync.WaitGroup
-	for range 5 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, err := r.Get(ctx, "Delta")
-			s.NoError(err)
-		}()
-	}
-	<-started
-	time.Sleep(20 * time.Millisecond) // let the other callers reach the registry while it creates
+	_, err := r.Get(ctx, "Created")
+	s.ErrorIs(err, context.Canceled)
+
 	close(release)
-	wg.Wait()
-
-	s.client.AssertNumberOfCalls(s.T(), "CreateProducer", 1)
+	_, err = r.Get(context.Background(), "Created")
+	s.NoError(err)
+	s.Len(s.client.createProducerOptions(), 1)
 }
 
-// fakePulsarProducer stands in for a *pulsar.Producer in producer recovery tests.
+func (s *ProducerRegistrySuite) TestConcurrentGetsForOneTopicCreateOneProducer() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		release := make(chan struct{})
+		s.client.On("CreateProducer", mock.Anything).Run(func(mock.Arguments) { <-release }).Return(nil, nil)
+		r := NewProducerRegistry(s.client, map[string]string{"Delta": "ws"})
+
+		var wg sync.WaitGroup
+		for range 5 {
+			wg.Go(func() {
+				_, err := r.Get(context.Background(), "Delta")
+				s.NoError(err)
+			})
+		}
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+
+		s.client.AssertNumberOfCalls(t, "CreateProducer", 1)
+	})
+}
+
+// fakePulsarProducer
 type fakePulsarProducer struct {
 	pulsar.Producer
 	sendErr error
@@ -191,7 +206,6 @@ func (s *ProducerRegistrySuite) TestRecreatesClosedProducerOnNextSend() {
 	s.ErrorIs(sendErr, pulsar.ErrProducerClosed)
 	s.Equal(1, p1.closed)
 
-	// Next send lazily creates p2 and succeeds through the same handle.
 	sendErr = errors.New("not called")
 	prod.SendAsync(ctx, &pulsar.ProducerMessage{}, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
 		sendErr = err

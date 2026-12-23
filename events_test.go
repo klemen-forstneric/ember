@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeEvent is minimal test data implementing Event.
+// fakeEvent
 type fakeEvent struct {
 	entityID string
 	typ      string
@@ -15,6 +15,7 @@ type fakeEvent struct {
 func (e fakeEvent) EntityID() string { return e.entityID }
 func (e fakeEvent) Type() string     { return e.typ }
 
+// orderedEvent
 type orderedEvent struct {
 	entityID    string
 	orderingKey string
@@ -23,6 +24,14 @@ type orderedEvent struct {
 func (e orderedEvent) EntityID() string    { return e.entityID }
 func (e orderedEvent) Type() string        { return "Ordered" }
 func (e orderedEvent) OrderingKey() string { return e.orderingKey }
+
+// identifiedEvent
+type identifiedEvent struct {
+	fakeEvent
+	id string
+}
+
+func (e identifiedEvent) EventID() string { return e.id }
 
 func TestEventsEmitAndAll(t *testing.T) {
 	var buf Events
@@ -40,9 +49,9 @@ func TestEventsAllClonesBuffer(t *testing.T) {
 	buf.Emit(fakeEvent{entityID: "1", typ: "A"})
 
 	got := buf.All()
-	got[0] = fakeEvent{entityID: "x", typ: "X"} // mutate the returned slice
+	got[0] = fakeEvent{entityID: "x", typ: "X"}
 
-	require.Equal(t, "A", buf.All()[0].Type()) // buffer unaffected
+	require.Equal(t, "A", buf.All()[0].Type(), "changing the returned slice changed the buffer")
 }
 
 func TestEventsClearThenEmit(t *testing.T) {
@@ -51,7 +60,7 @@ func TestEventsClearThenEmit(t *testing.T) {
 	buf.Clear()
 	require.Empty(t, buf.All())
 
-	buf.Emit(fakeEvent{entityID: "1", typ: "B"}) // append after nil must not panic
+	buf.Emit(fakeEvent{entityID: "1", typ: "B"})
 	require.Len(t, buf.All(), 1)
 	require.Equal(t, "B", buf.All()[0].Type())
 }

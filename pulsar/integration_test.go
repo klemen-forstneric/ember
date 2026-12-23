@@ -156,8 +156,6 @@ func TestKeySharedDeliveryKeepsEachEntityOnOneConsumer(t *testing.T) {
 		cs[i] = c
 	}
 
-	time.Sleep(2 * time.Second)
-
 	registry := NewProducerRegistry(client, map[string]string{"Bumped": topic})
 	t.Cleanup(func() { _ = registry.Close() })
 	publisher := NewPublisher(registry, 0)
@@ -228,15 +226,12 @@ func TestKeySharedDeliveryFollowsTheOrderingKey(t *testing.T) {
 		cs[i] = c
 	}
 
-	time.Sleep(2 * time.Second)
-
 	registry := NewProducerRegistry(client, map[string]string{"Bumped": topic})
 	t.Cleanup(func() { _ = registry.Close() })
 	publisher := NewPublisher(registry, 0)
 
 	reader := newKeySharedReader(t, cs)
 
-	// Every event is its own entity, so only the ordering key can keep a key's events together.
 	for n := range eventsPerKey {
 		for k := range orderingKeys {
 			orderingKey := fmt.Sprintf("chat-%02d", k)
@@ -301,8 +296,6 @@ func TestKeySharedSurvivesConcurrentPublishers(t *testing.T) {
 		cs[i] = c
 	}
 
-	time.Sleep(2 * time.Second)
-
 	registry := NewProducerRegistry(client, map[string]string{"Bumped": topic})
 	t.Cleanup(func() { _ = registry.Close() })
 	publisher := NewPublisher(registry, 0)
@@ -346,7 +339,7 @@ func TestKeySharedSurvivesConcurrentPublishers(t *testing.T) {
 	}
 }
 
-// bumped is the event seqEnvelope publishes.
+// bumped
 type bumped struct {
 	N int `json:"n"`
 }
@@ -354,7 +347,7 @@ type bumped struct {
 func (bumped) Type() string     { return "Bumped" }
 func (bumped) EntityID() string { return "" }
 
-// blockingSubscription closes started when it begins handling, then waits for release.
+// blockingSubscription
 type blockingSubscription struct {
 	started chan struct{}
 	release chan struct{}
@@ -399,7 +392,11 @@ func TestStopAcksTheEventItWasHandling(t *testing.T) {
 		s.Stop()
 		close(stopped)
 	}()
-	time.Sleep(200 * time.Millisecond) // Stop is waiting on the handler
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned before the handler finished")
+	case <-time.After(200 * time.Millisecond):
+	}
 	close(sub.release)
 	select {
 	case <-stopped:
@@ -462,8 +459,6 @@ func TestConsumerRecoversAfterSDKClose(t *testing.T) {
 		t.Fatal("timed out waiting for initial event")
 	}
 
-	// Force-close the underlying SDK consumer, reproducing pulsar-client-go's
-	// closeWithCause state (closeCh closed while messageCh stays open).
 	consumers.mu.Lock()
 	pc := consumers.consumers["recover"][0].(*pulsarConsumer)
 	consumers.mu.Unlock()
@@ -503,19 +498,16 @@ func TestProducerRecoversAfterSDKClose(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, reader.Ack(msg))
 
-	// Force-close the underlying SDK producer.
 	producers.mu.Lock()
-	pp := producers.producers[topic].p.(*pulsarProducer)
+	pp := producers.producers[topic].p
 	producers.mu.Unlock()
 	inner, err := pp.producer()
 	require.NoError(t, err)
 	inner.Close()
 
-	// First publish observes ErrProducerClosed and resets the inner handle.
 	err = pub.Publish(ctx, []ember.EventEnvelope{seqEnvelope("e1", 2)})
 	require.ErrorIs(t, err, pulsar.ErrProducerClosed)
 
-	// Next publish lazily recreates the SDK producer and succeeds.
 	require.NoError(t, pub.Publish(ctx, []ember.EventEnvelope{seqEnvelope("e1", 2)}))
 	msg, err = reader.Receive(ctx)
 	require.NoError(t, err)

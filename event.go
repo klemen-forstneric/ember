@@ -1,6 +1,7 @@
 package ember
 
 import (
+	"cmp"
 	"context"
 	"time"
 )
@@ -17,8 +18,7 @@ type EventMarshaler interface {
 	Unmarshal(ctx context.Context, e *MarshaledEvent) (Event, error)
 }
 
-// EventRepository is the outbox's durable write side. Save runs inside the
-// caller's transaction.
+// EventRepository
 type EventRepository interface {
 	Save(ctx context.Context, envelopes []EventEnvelope) error
 }
@@ -49,9 +49,14 @@ type Event interface {
 	Type() string
 }
 
-// OrderingKeyer is optional on an Event: the key it is ordered by, when that is not its entity id.
+// OrderingKeyer
 type OrderingKeyer interface {
 	OrderingKey() string
+}
+
+// EventIDer
+type EventIDer interface {
+	EventID() string
 }
 
 // ReceivedEvent
@@ -63,13 +68,14 @@ type ReceivedEvent struct {
 	Timestamp time.Time
 }
 
-// envelopeBuilder stamps events into envelopes.
+// envelopeBuilder
 type envelopeBuilder struct {
 	ider      IDer
 	metadata  MetadataGetter
 	marshaler EventMarshaler
 }
 
+// staged
 type staged struct {
 	event   Event
 	version uint64
@@ -83,7 +89,7 @@ func (s staged) OrderingKey() string {
 	return s.event.EntityID()
 }
 
-func (b envelopeBuilder) build(ctx context.Context, events []staged) ([]EventEnvelope, error) {
+func (b envelopeBuilder) Build(ctx context.Context, events []staged) ([]EventEnvelope, error) {
 	metadata, err := b.metadata.Get(ctx)
 	if err != nil {
 		return nil, err
@@ -95,8 +101,12 @@ func (b envelopeBuilder) build(ctx context.Context, events []staged) ([]EventEnv
 		if err != nil {
 			return nil, err
 		}
+		id := b.ider.ID()
+		if e, ok := e.event.(EventIDer); ok {
+			id = cmp.Or(e.EventID(), id)
+		}
 		envelopes = append(envelopes, EventEnvelope{
-			ID:          b.ider.ID(),
+			ID:          id,
 			EntityID:    e.event.EntityID(),
 			OrderingKey: e.OrderingKey(),
 			Version:     e.version,

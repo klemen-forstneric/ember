@@ -82,10 +82,9 @@ func (m *mockPulsarClient) createProducerOptions() []pulsar.ProducerOptions {
 	return out
 }
 
-// mockProducer is a testify mock for the producer interface. SendAsync invokes
-// the callback synchronously (as the SDK does) with the configured send error
-// (Return arg 0), so the Publisher observes success or failure through it.
+// mockProducer
 type mockProducer struct {
+	pulsar.Producer
 	mock.Mock
 }
 
@@ -98,7 +97,6 @@ func (m *mockProducer) Close() {
 	m.Called()
 }
 
-// sent flattens every ProducerMessage passed to SendAsync, in call order.
 func (m *mockProducer) sent() []*pulsar.ProducerMessage {
 	var out []*pulsar.ProducerMessage
 	for _, c := range m.Calls {
@@ -109,16 +107,16 @@ func (m *mockProducer) sent() []*pulsar.ProducerMessage {
 	return out
 }
 
-// mockProducerRegistry is a testify mock for the producerRegistry interface.
+// mockProducerRegistry
 type mockProducerRegistry struct {
 	mock.Mock
 }
 
-func (m *mockProducerRegistry) Get(ctx context.Context, eventType string) (producer, error) {
+func (m *mockProducerRegistry) Get(ctx context.Context, eventType string) (*pulsarProducer, error) {
 	args := m.Called(ctx, eventType)
-	var p producer
+	var p *pulsarProducer
 	if v := args.Get(0); v != nil {
-		p = v.(producer)
+		p = &pulsarProducer{inner: v.(pulsar.Producer)}
 	}
 	return p, args.Error(1)
 }
@@ -127,9 +125,7 @@ func (m *mockProducerRegistry) Close() error {
 	return m.Called().Error(0)
 }
 
-// mockConsumer is a testify mock for the consumer interface. Receive is
-// channel-backed: tests push onto in to drive delivery, and closing in makes
-// Receive return receiveErr (defaulting to a closed-consumer error).
+// mockConsumer
 type mockConsumer struct {
 	mock.Mock
 	in         chan pulsar.Message
@@ -172,8 +168,6 @@ func (m *mockConsumer) MaxDeliveries() (int, bool) {
 	return args.Int(0), args.Bool(1)
 }
 
-// callCount reports how many times method was invoked. Safe to read once the
-// subscriber goroutines have stopped (after Stop).
 func (m *mockConsumer) callCount(method string) int {
 	n := 0
 	for _, c := range m.Calls {
@@ -184,7 +178,7 @@ func (m *mockConsumer) callCount(method string) int {
 	return n
 }
 
-// mockConsumerRegistry is a testify mock for the consumerRegistry interface.
+// mockConsumerRegistry
 type mockConsumerRegistry struct {
 	mock.Mock
 }
@@ -206,7 +200,19 @@ func (m *mockConsumerRegistry) Close() error {
 	return m.Called().Error(0)
 }
 
-// partitions is the metadata of a topic with that many partitions.
+// partitions
 type partitions uint32
 
 func (p partitions) NumPartitions() uint32 { return uint32(p) }
+
+// unackedProducer
+type unackedProducer struct {
+	pulsar.Producer
+	onSend func()
+}
+
+func (p unackedProducer) SendAsync(context.Context, *pulsar.ProducerMessage, func(pulsar.MessageID, *pulsar.ProducerMessage, error)) {
+	p.onSend()
+}
+
+func (p unackedProducer) Close() {}

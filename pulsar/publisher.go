@@ -11,30 +11,28 @@ import (
 	"github.com/klemen-forstneric/ember"
 )
 
-// defaultMaxMessageSize matches Pulsar's default maxMessageSize.
 const defaultMaxMessageSize = 5 * 1024 * 1024
 
-// producerRegistry resolves the producer for an event type, creating and
-// caching it on demand. Get returns an error for an unmapped event type.
+// producerRegistry
 type producerRegistry interface {
-	Get(ctx context.Context, eventType string) (producer, error)
+	Get(ctx context.Context, eventType string) (*pulsarProducer, error)
 	Close() error
 }
 
-// Publisher sends marshaled event envelopes onto Pulsar topics, routing each
-// event to its topic via the producerRegistry.
+// Publisher
 type Publisher struct {
 	registry       producerRegistry
 	maxMessageSize int
 }
 
-// NewPublisher builds a Publisher. maxMessageSize caps the marshaled payload
-// size; 0 uses defaultMaxMessageSize.
 func NewPublisher(r producerRegistry, maxMessageSize int) *Publisher {
 	if maxMessageSize <= 0 {
 		maxMessageSize = defaultMaxMessageSize
 	}
-	return &Publisher{registry: r, maxMessageSize: maxMessageSize}
+	return &Publisher{
+		registry:       r,
+		maxMessageSize: maxMessageSize,
+	}
 }
 
 func (p *Publisher) Publish(ctx context.Context, envelopes []ember.EventEnvelope) error {
@@ -43,7 +41,7 @@ func (p *Publisher) Publish(ctx context.Context, envelopes []ember.EventEnvelope
 	}
 
 	type pending struct {
-		prod producer
+		prod *pulsarProducer
 		msg  *pulsar.ProducerMessage
 	}
 
@@ -87,20 +85,27 @@ func (p *Publisher) Publish(ctx context.Context, envelopes []ember.EventEnvelope
 		})
 	}
 
-	errs := make([]error, len(prepared))
+	done := make(chan error, 1)
+	go func() {
+		errs := make([]error, len(prepared))
+		var wg sync.WaitGroup
+		wg.Add(len(prepared))
+		for i, pm := range prepared {
+			pm.prod.SendAsync(ctx, pm.msg, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
+				errs[i] = err
+				wg.Done()
+			})
+		}
+		wg.Wait()
+		done <- errors.Join(errs...)
+	}()
 
-	var wg sync.WaitGroup
-	for i, pm := range prepared {
-		wg.Add(1)
-		i, pm := i, pm
-		pm.prod.SendAsync(ctx, pm.msg, func(_ pulsar.MessageID, _ *pulsar.ProducerMessage, err error) {
-			errs[i] = err
-			wg.Done()
-		})
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	wg.Wait()
-
-	return errors.Join(errs...)
 }
 
 func (p *Publisher) Close() error {

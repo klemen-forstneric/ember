@@ -11,38 +11,36 @@ type IDer interface {
 	ID() string
 }
 
-// Publisher builds event envelopes and hands each to the guarantee of the
-// option that covers its event.
+// Publisher
 type Publisher struct {
 	builder  envelopeBuilder
-	listed   map[string]*PublisherOption // each listed event type to the option that lists it
-	unlisted *PublisherOption            // covers every event no option lists; nil when there is none
+	listed   map[string]*PublisherOption
+	unlisted *PublisherOption
 }
 
-// NewPublisher delivers each event with the guarantee of the option that lists
-// it, and every unlisted event with the one option that lists none. It panics
-// on a wiring mistake: no option, an event type listed twice, or two options
-// that list no events.
 func NewPublisher(i IDer, mg MetadataGetter, m EventMarshaler, opts ...PublisherOption) *Publisher {
 	if len(opts) == 0 {
-		panic("ember: a Publisher needs a delivery guarantee")
+		panic("ember: a Publisher needs a delivery guarantee") //nolint:no-panic // wiring mistake at startup
 	}
 	o := options(opts)
 	return &Publisher{
-		builder:  envelopeBuilder{ider: i, metadata: mg, marshaler: m},
-		listed:   o.listed(),
-		unlisted: o.unlisted(),
+		builder: envelopeBuilder{
+			ider:      i,
+			metadata:  mg,
+			marshaler: m,
+		},
+		listed:   o.Listed(),
+		unlisted: o.Unlisted(),
 	}
 }
 
-// stage stages each option's events with its guarantee, in emit order, and
-// returns one delivery for every guarantee that defers one.
+//nolint:method-visibility // internal step shared with the saver
 func (p *Publisher) stage(ctx context.Context, events []staged) (delivery, error) {
 	if len(events) == 0 {
 		return nil, nil
 	}
 
-	envelopes, err := p.builder.build(ctx, events)
+	envelopes, err := p.builder.Build(ctx, events)
 	if err != nil {
 		return nil, err
 	}
@@ -82,12 +80,13 @@ func (p *Publisher) stage(ctx context.Context, events []staged) (delivery, error
 	}, nil
 }
 
-// Publish is the entity-less path: no transaction is in scope, so a deferred
-// delivery runs immediately.
 func (p *Publisher) Publish(ctx context.Context, events ...Event) error {
 	st := make([]staged, 0, len(events))
 	for i, e := range events {
-		st = append(st, staged{event: e, index: i})
+		st = append(st, staged{
+			event: e,
+			index: i,
+		})
 	}
 
 	d, err := p.stage(ctx, st)
@@ -100,7 +99,6 @@ func (p *Publisher) Publish(ctx context.Context, events ...Event) error {
 	return d(ctx)
 }
 
-// option is the option that covers e: the one that lists it, else the unlisted one.
 func (p *Publisher) option(e Event) (*PublisherOption, error) {
 	if o, ok := p.listed[e.Type()]; ok {
 		return o, nil
@@ -114,14 +112,12 @@ func (p *Publisher) option(e Event) (*PublisherOption, error) {
 // options
 type options []PublisherOption
 
-// listed maps each event type an option lists to that option; it panics on a
-// type listed twice.
-func (o options) listed() map[string]*PublisherOption {
+func (o options) Listed() map[string]*PublisherOption {
 	out := map[string]*PublisherOption{}
 	for i := range o {
 		for _, e := range o[i].events {
 			if _, twice := out[e.Type()]; twice {
-				panic(fmt.Sprintf("ember: event %s has two delivery guarantees", e.Type()))
+				panic(fmt.Sprintf("ember: event %s has two delivery guarantees", e.Type())) //nolint:no-panic // wiring mistake at startup
 			}
 			out[e.Type()] = &o[i]
 		}
@@ -129,16 +125,14 @@ func (o options) listed() map[string]*PublisherOption {
 	return out
 }
 
-// unlisted is the option that lists no events; nil when there is none. It
-// panics on two.
-func (o options) unlisted() *PublisherOption {
+func (o options) Unlisted() *PublisherOption {
 	var out *PublisherOption
 	for i := range o {
 		if len(o[i].events) > 0 {
 			continue
 		}
 		if out != nil {
-			panic("ember: two delivery guarantees cover every unlisted event")
+			panic("ember: two delivery guarantees cover every unlisted event") //nolint:no-panic // wiring mistake at startup
 		}
 		out = &o[i]
 	}
